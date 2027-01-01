@@ -28,10 +28,20 @@ def report(root):
                     continue
                 cfg,res,hist,met,receipt,tracking=[json.loads((d/(k+'.json')).read_text()) for k in ('config','resources','history','metrics','done','tracking')]
                 assert cfg['seed']==seed and cfg['dataset']==name and cfg['mask']==mask
-                assert cfg['manifest']==sha(root/f'{name}-{seed}.npy') and cfg['data']==sha(root/f'{name}.npz')
-                assert [r['step'] for r in hist]==list(range(200,2001,200))
+                assert cfg['optimizer']=='AdamW' and cfg['protocol']=='2.1'
+                assert cfg['data']==sha(root/f'{name}.npz')
+                rng=np.random.default_rng(seed)
+                digest=hashlib.sha256()
+                for _ in range(20):
+                    digest.update(rng.permutation(a['train']).tobytes())
+                assert cfg['manifest']==digest.hexdigest()
+                batches=(len(a['train'])+31)//32
+                assert hist[-1]['examples']==20*len(a['train'])
+                final=metrics(dict(np.load(d/'final_validation.npz')))
+                assert abs(final['pinball']-hist[-1]['pinball'])<1e-8
+                assert [r['step'] for r in hist]==[batches*i for i in range(1,21)]
                 assert min(hist,key=lambda x:x['pinball'])['step']==met['best_step']==res['best_step']
-                assert res['updates']==2000 and cfg['params']==2010576
+                assert res['updates']==20*batches and cfg['params']==2010576
                 for k in ('best','latest'): assert sha(d/(k+'.pt'))==res[k+'_sha']
                 v=dict(np.load(d/'validation.npz'))
                 assert np.array_equal(v['origins'],a['times'][a['val']])
@@ -44,7 +54,7 @@ def report(root):
                         for key,arr in x.items(): np.testing.assert_allclose(arr,met[k][key],atol=1e-10)
                     else: np.testing.assert_allclose(x,met[k],atol=1e-10)
                 row=dict(dataset=name,mask=mask,seed=seed,gpu=cfg['gpu'],precision=cfg['precision'],
-                         **res,pinball=scores['pinball'],mae=scores['mae'],mse=scores['mse'],
+                         **res,final_pinball=final['pinball'],final_mae=final['mae'],pinball=scores['pinball'],mae=scores['mae'],mse=scores['mse'],
                          coverage=scores['coverage'],mean_width=scores['width'],
                          quantile_coverage=json.dumps(scores['quantile_coverage']),url=tracking['url'],
                          artifact=receipt['name'],initial=cfg['initial'],manifest=cfg['manifest'])
@@ -72,7 +82,7 @@ def report(root):
             summary.append('')
     write(root/'runs.csv',rows)
     write(root/'paired.csv',pairs)
-    summary+=['## Status','',f'{len(rows)}/12 verified fits, {len(rows)*2000} updates. Three seeds are a screening comparison. Retain both references in the absence of agreement.','Pending: '+(', '.join(pending) or 'none'),'', 'Restart from the pinned checkout with the downloaded project folder and W&B environment using `python -m phase0.run --root phase0_v1`.']
+    summary+=['## Status','',f'{len(rows)}/12 verified fits, {sum(r["updates"] for r in rows)} updates. Three seeds are a screening comparison. Retain both references in the absence of agreement.','Pending: '+(', '.join(pending) or 'none'),'', 'Restart from the pinned checkout with the downloaded project folder and W&B environment using `python -m phase0.epochs --root results/phase0_adamw20`.']
     (root/'summary.md').write_text('\n'.join(summary)+'\n')
     print('\n'.join(summary))
     return pending

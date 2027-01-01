@@ -66,18 +66,15 @@ class Model(nn.Module):
         high=mid+F.softplus(raw[...,5:]).cumsum(-1)
         return torch.cat((low,mid,high),-1)
 
+ADAMW = dict(lr=0.0003, betas=(0.9, 0.95), eps=1e-8, weight_decay=0.0)
+
 def optimizers(model):
-    mats=[p for p in model.blocks.parameters() if p.ndim==2]
-    ids=set(map(id,mats))
-    other=[p for p in model.parameters() if id(p) not in ids]
-    assert len(ids)==len(mats)==36 and len(other)+36==len(list(model.parameters()))
-    return (torch.optim.Muon(mats,lr=.02,momentum=.95,nesterov=True,ns_steps=5,
-                             weight_decay=.01,adjust_lr_fn=None),
-            torch.optim.AdamW(other,lr=.0003,betas=(.9,.95),eps=1e-8,weight_decay=0.))
+    params = [p for p in model.parameters() if p.requires_grad]
+    return (torch.optim.AdamW(params, **ADAMW),)
 
 def rates(step,total=2000):
     f=step/100 if step<=100 else .1+.45*(1+math.cos(math.pi*(step-100)/(total-100)))
-    return .02*f,.0003*f
+    return (ADAMW["lr"]*f,)
 
 def loss(pred,y):
     e=y.float().unsqueeze(-1)-pred.float()

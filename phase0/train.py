@@ -113,6 +113,7 @@ def state(model,opts,config,s,history,elapsed):
 def restore(path,model,opts,cfg):
     a=torch.load(path,map_location='cpu',weights_only=False)
     assert a['config']==cfg and a['cursor']==a['history'][-1].get('examples',a['step']*32) and a['manifest']==cfg['manifest']
+    assert len(opts)==len(a['opts'])==1
     model.load_state_dict(a['model'])
     for o,v in zip(opts,a['opts']): o.load_state_dict(v)
     random.setstate(a['py'])
@@ -124,11 +125,11 @@ def restore(path,model,opts,cfg):
 def checkpoint(path,a):
     atom(path,lambda p:torch.save(a,p))
     b=torch.load(path,map_location='cpu',weights_only=False)
-    assert b['step']==a['step'] and b['config']==a['config'] and len(b['opts'])==2
+    assert b['step']==a['step'] and b['config']==a['config'] and len(b['opts'])==1
     assert all(torch.equal(v.cpu(),b['model'][k]) for k,v in a['model'].items())
 
 def smoke(root):
-    assert torch.cuda.is_available() and hasattr(torch.optim,'Muon')
+    assert torch.cuda.is_available()
     for name in SETS:
         data=Data(root,name,42)
         ids=data.stream[0,:4]
@@ -139,6 +140,9 @@ def smoke(root):
             seed_all(42)
             m=Model(mask).cuda()
             opts=optimizers(m)
+            assert len(opts)==1 and isinstance(opts[0],torch.optim.AdamW)
+            assigned=[p for g in opts[0].param_groups for p in g['params']]
+            assert len(assigned)==len(set(assigned)) and set(assigned)==set(m.parameters())
             initial.append(fingerprint(m))
             with torch.no_grad():
                 pred=predict(m,x,data.btc)

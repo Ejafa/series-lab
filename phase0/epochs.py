@@ -1,4 +1,5 @@
 import math
+from .model import ADAMW
 from .train import *
 import wandb
 import shutil
@@ -17,7 +18,7 @@ def epoch_orders(origins,seed):
 def one(root,name,seed,mask,init,initial,env,micro):
     d=root/'runs'/name/mask/str(seed)
     d.mkdir(parents=True,exist_ok=True)
-    tag=f'p0-v2-e20-{name}-{mask}-{seed}'
+    tag=f'p0-adamw-e20-{name}-{mask}-{seed}'
     seed_all(seed)
     data=Data(root,name,seed)
     origins=np.load(root/f'{name}.npz')['train']
@@ -34,9 +35,8 @@ def one(root,name,seed,mask,init,initial,env,micro):
     cfg=dict(**env,dataset=name,seed=seed,mask=mask,manifest=digest.hexdigest(),data=data.digest,
              initial=initial,params=2010576,micro=micro,batch=32,steps=budget,validation_period=batches,
              epochs=20,early_stopping=False,train_windows=len(origins),sampling="permutation",
-             muon=dict(lr=.02,momentum=.95,weight_decay=.01,nesterov=True,ns_steps=5,adjust_lr_fn=None),
-             adamw=dict(lr=.0003,betas=[.9,.95],eps=1e-8,weight_decay=0),clip=1.,warmup=100,
-             objective='mean pinball',protocol='2.0')
+             optimizer="AdamW",adamw={**ADAMW,"betas":list(ADAMW["betas"])},clip=1.,warmup=100,
+             objective='mean pinball',protocol='2.1')
     if (d/'config.json').exists(): assert json.loads((d/'config.json').read_text())==cfg
     dump(d/'config.json',cfg)
     if (d/'done.json').exists(): return
@@ -67,8 +67,7 @@ def one(root,name,seed,mask,init,initial,env,micro):
             if s%100==0 or s==1:
                 v=float(val)
                 if not math.isfinite(v): raise ValueError(f'nonfinite {tag} step {s}')
-                run.log(dict(update=s,train_pinball=v,grad_norm=norm.item(),muon_lr=rates(s,budget)[0],
-                             adamw_lr=rates(s,budget)[1],progress_pct=100*s/budget,epoch_fraction=s/batches))
+                run.log(dict(update=s,train_pinball=v,grad_norm=norm.item(),adamw_lr=rates(s,budget)[0],progress_pct=100*s/budget,epoch_fraction=s/batches))
                 print(tag,s,v,flush=True)
             if s%batches: continue
             torch.cuda.synchronize()
@@ -123,7 +122,7 @@ def one(root,name,seed,mask,init,initial,env,micro):
 
 def main():
     p=argparse.ArgumentParser()
-    p.add_argument('--root',type=Path,default=Path('phase0_v2'))
+    p.add_argument('--root',type=Path,default=Path('results/phase0_adamw20'))
     p.add_argument('--micro',type=int,choices=[1,2,4,8,16,32],default=32)
     p.add_argument('--pair',type=int,choices=range(6))
     args=p.parse_args()

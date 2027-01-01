@@ -23,7 +23,7 @@ def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def load(path):
+def load(path, *, rows=46080):
     sha = next(s.split()[0] for s in (ROOT / "SHA256SUMS").read_text().splitlines()
                if s.endswith("data/ETTm1.csv"))
     if not path.exists():
@@ -35,7 +35,7 @@ def load(path):
         tmp.replace(path)
     if digest(path) != sha:
         raise ValueError("ETTm1 checksum mismatch")
-    train_end, val_end = 34560, 46080
+    train_end, val_end = 34560, rows
     raw = np.loadtxt(path, delimiter=",", skiprows=1, usecols=range(1, 8),
                      max_rows=val_end, dtype=np.float32)
     assert raw.shape == (val_end, 7) and np.isfinite(raw).all()

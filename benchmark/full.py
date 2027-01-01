@@ -41,7 +41,7 @@ def fit(args, model_name, seed, out, run):
                           enc_in=7, moving_avg=25, d_model=64, n_heads=4, d_ff=128,
                           factor=3, dropout=0.1, e_layers=2, activation="gelu",
                           embed="timeF", freq="t")
-    data, sha, cut = load(args.data, rows=46080 if args.check else 57600)
+    data, sha, cut = load(args.data, rows=46080)
     windows = data.unfold(0, L+H, 1).transpose(1, 2)
     train = windows[:cut-L-H+1]
     val = windows[cut-L:46080-L-H+1]
@@ -52,7 +52,7 @@ def fit(args, model_name, seed, out, run):
                   dataset_sha256=sha, train_windows=len(train), val_windows=len(val),
                   splits=[0, cut, 46080, 57600], optimizer="AdamW", lr=0.001,
                   weight_decay=0.01, batch=32, objective="mse", selection="val_mae",
-                  epochs=1 if args.check else 20, patience=5, check=args.check,
+                  epochs=1 if args.check else 20, early_stopping=False, check=args.check,
                   git=subprocess.check_output(["git","rev-parse","HEAD"], text=True).strip(),
                   torch=str(torch.__version__), numpy=np.__version__, cuda=torch.version.cuda,
                   python=platform.python_version(), gpu=torch.cuda.get_device_name(),
@@ -102,37 +102,36 @@ def fit(args, model_name, seed, out, run):
         (out / "history.json").write_text(json.dumps(history, allow_nan=False))
         if run is not None:
             run.log(record)
-        if epoch-best_epoch >= config["patience"]:
-            break
+    assert len(history) == config["epochs"]
+    final = out / "final.pt"
+    torch.save(model.state_dict(), final)
+    model.load_state_dict(torch.load(final, weights_only=True))
+    final_metrics = score(model, val)
+    assert abs(final_metrics["mae"] - history[-1]["val_mae"]) < 1e-6
     model.load_state_dict(torch.load(path, weights_only=True))
     restored = score(model, val)
     assert abs(restored["mae"] - best) < 1e-6
-    report = dict(config=config, history=history, best_epoch=best_epoch, validation=restored,
+    report = dict(config=config, history=history, final_validation=final_metrics,
+                  final_sha256=digest(final), best_epoch=best_epoch, validation=restored,
                   checkpoint_sha256=digest(path), reload_ok=True, updated=True)
-    if not args.check:
-        test = windows[46080-L:]
-        assert len(test) == 11425
-        report.update(test=score(model,test), test_windows=len(test))
-        if run is not None:
-            run.log({"test_"+k:v for k,v in report["test"].items()})
     torch.cuda.synchronize()
     report.update(seconds=time.perf_counter()-start, peak_bytes=torch.cuda.max_memory_allocated())
     (out / "metrics.json").write_text(json.dumps(report, indent=2, allow_nan=False))
     if args.wandb == "online":
         import wandb
         art = wandb.Artifact("baseline-"+run.id, type="model")
-        for file in ("metrics.json", "best.pt"):
+        for file in ("metrics.json", "best.pt", "final.pt"):
             art.add_file(str(out / file))
         saved = run.log_artifact(art).wait()
         remote = Path(saved.download(root=str(out / "verification")))
-        for file in ("metrics.json", "best.pt"):
+        for file in ("metrics.json", "best.pt", "final.pt"):
             assert digest(remote / file) == digest(out / file)
         (out / "receipt.json").write_text(json.dumps(dict(name=saved.qualified_name,
             id=saved.id, digest=saved.digest, verified=True)))
 
 
 def run_one(args, name, seed):
-    label = f"ETTm1-{name}-AdamW-{seed}"
+    label = f"fixed20-ETTm1-{name}-AdamW-{seed}"
     out = args.out / label
     if (out/"done").exists():
         return
@@ -161,7 +160,7 @@ def main():
     args.check = args.check or args.check_all_seeds
     jobs = [(name, seed) for name in ("PatchTST", "iTransformer", "DLinear")
             for seed in ([17] if args.check and not args.check_all_seeds else [17, 29, 43])
-            if not (args.out / f"ETTm1-{name}-AdamW-{seed}" / "done").exists()]
+            if not (args.out / f"fixed20-ETTm1-{name}-AdamW-{seed}" / "done").exists()]
     if not jobs:
         return
     if args.workers == 1:

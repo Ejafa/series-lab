@@ -58,8 +58,8 @@ def predict(model,x,btc):
         z=model(x)
     return z[:,:,3:4] if btc else z
 
-def step(model,opts,data,s,micro=32,ids=None):
-    for o,lr in zip(opts,rates(s)):
+def step(model,opts,data,s,micro=32,ids=None,budget=2000):
+    for o,lr in zip(opts,rates(s,budget)):
         o.param_groups[0]['lr']=lr
         o.zero_grad(set_to_none=True)
     ids=data.stream[s-1] if ids is None else ids
@@ -106,13 +106,13 @@ def latency(model,data):
 
 def state(model,opts,config,s,history,elapsed):
     return dict(model=model.state_dict(),opts=[o.state_dict() for o in opts],config=config,
-        step=s,cursor=s*32,history=history,best=min(h['pinball'] for h in history),
+        step=s,cursor=history[-1].get("examples",s*32),history=history,best=min(h['pinball'] for h in history),
         manifest=config['manifest'],elapsed=elapsed,py=random.getstate(),np=np.random.get_state(),
         torch=torch.get_rng_state(),cuda=torch.cuda.get_rng_state())
 
 def restore(path,model,opts,cfg):
     a=torch.load(path,map_location='cpu',weights_only=False)
-    assert a['config']==cfg and a['cursor']==a['step']*32 and a['manifest']==cfg['manifest']
+    assert a['config']==cfg and a['cursor']==a['history'][-1].get('examples',a['step']*32) and a['manifest']==cfg['manifest']
     model.load_state_dict(a['model'])
     for o,v in zip(opts,a['opts']): o.load_state_dict(v)
     random.setstate(a['py'])

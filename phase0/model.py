@@ -75,8 +75,8 @@ def optimizers(model):
                              weight_decay=.01,adjust_lr_fn=None),
             torch.optim.AdamW(other,lr=.0003,betas=(.9,.95),eps=1e-8,weight_decay=0.))
 
-def rates(step):
-    f=step/100 if step<=100 else .1+.45*(1+math.cos(math.pi*(step-100)/1900))
+def rates(step,total=2000):
+    f=step/100 if step<=100 else .1+.45*(1+math.cos(math.pi*(step-100)/(total-100)))
     return .02*f,.0003*f
 
 def loss(pred,y):

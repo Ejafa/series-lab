@@ -155,10 +155,12 @@ def main():
     p.add_argument("--out", type=Path, required=True)
     p.add_argument("--check", action="store_true")
     p.add_argument("--wandb", choices=["disabled","offline","online"], default="disabled")
-    p.add_argument("--workers", type=int, choices=range(1, 10), default=1)
+    p.add_argument("--workers", type=int, choices=range(1, 10), default=7)
+    p.add_argument("--check-all-seeds", action="store_true", help="Short validation checks on all nine jobs")
     args = p.parse_args()
+    args.check = args.check or args.check_all_seeds
     jobs = [(name, seed) for name in ("PatchTST", "iTransformer", "DLinear")
-            for seed in ([17] if args.check else [17, 29, 43])
+            for seed in ([17] if args.check and not args.check_all_seeds else [17, 29, 43])
             if not (args.out / f"ETTm1-{name}-AdamW-{seed}" / "done").exists()]
     if not jobs:
         return

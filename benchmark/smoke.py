@@ -13,7 +13,7 @@ import numpy as np
 import torch
 
 from benchmark.tracking import track
-from models import DLinear, PatchTST
+from models import DLinear, PatchTST, iTransformer
 
 ROOT = Path(__file__).resolve().parent
 URL = "https://raw.githubusercontent.com/zhouhaoyi/ETDataset/main/ETT-small/ETTm1.csv"
@@ -53,6 +53,8 @@ def main():
     parser.add_argument("--seed", type=int, default=17)
     parser.add_argument("--wandb", choices=("disabled", "offline", "online"), default="disabled")
     parser.add_argument("--log-every", type=int, default=1)
+    parser.add_argument("--model", choices=["DLinear", "PatchTST", "iTransformer"])
+    parser.add_argument("--optimizer", choices=["adam", "muon"], default="adam")
     args = parser.parse_args()
     assert args.log_every > 0
     assert torch.cuda.is_available() and args.steps > 0 and args.batch > 0
@@ -64,7 +66,7 @@ def main():
 def train(args, run):
     cfg = SimpleNamespace(task_name="long_term_forecast", seq_len=512, pred_len=96,
                           enc_in=7, moving_avg=25, d_model=32, n_heads=4, d_ff=64,
-                          factor=3, dropout=0.1, e_layers=1, activation="gelu")
+                          factor=3, dropout=0.1, e_layers=1, activation="gelu", embed="timeF", freq="t")
     data, sha, cut = load(args.data)
     L, H = cfg.seq_len, cfg.pred_len
     windows = data.unfold(0, L + H, 1).transpose(1, 2)
@@ -74,7 +76,9 @@ def train(args, run):
     val = windows[cut-L::H][:32]
     x, y = val[:, :L], val[:, L:]
     assert y.shape == (32, H, 7)
-    report = dict(kind="reduced validation smoke", config=vars(cfg), seed=args.seed,
+    report = dict(optimizer=args.optimizer, model=args.model or "pair",
+                  matrix_lr=0.02 if args.optimizer == "muon" else 0.001,
+                  auxiliary_lr=0.001, kind="reduced validation smoke", config=vars(cfg), seed=args.seed,
                   batch=args.batch, steps=args.steps, dataset_sha256=sha,
                   git=subprocess.check_output(["git","rev-parse","HEAD"], text=True).strip(),
                   gpu=torch.cuda.get_device_name(), precision="float32", torch=str(torch.__version__),
@@ -90,13 +94,24 @@ def train(args, run):
     report["models"]["seasonal_naive"] = score(x[:, -96:])
     if run is not None:
         run.config.update({k: v for k, v in report.items() if k != "models"})
-        run.config.update(dict(dataset="ETTm1", learning_rate=0.001, log_every=args.log_every))
+        run.config.update(dict(dataset="ETTm1", log_every=args.log_every))
         run.log({f"{model}/val_{key}": value for model, scores in report["models"].items()
                  for key, value in scores.items()})
-    for name, cls in [("DLinear", DLinear.Model), ("PatchTST", PatchTST.Model)]:
+    models = {"DLinear": DLinear.Model, "PatchTST": PatchTST.Model, "iTransformer": iTransformer.Model}
+    for name in ([args.model] if args.model else ["DLinear", "PatchTST"]):
+        cls = models[name]
         torch.manual_seed(args.seed)
         model = cls(cfg).cuda()
-        opt = torch.optim.Adam(model.parameters(), lr=0.001)
+        params = [p for p in model.parameters() if p.requires_grad]
+        matrices = [p for p in params if p.ndim == 2]
+        if args.optimizer == "muon":
+            assert matrices
+            opts = [torch.optim.Muon(matrices, lr=0.02, momentum=0.95, weight_decay=0.0)]
+            other = [p for p in params if p.ndim != 2]
+            if other:
+                opts.append(torch.optim.AdamW(other, lr=0.001, weight_decay=0.0))
+        else:
+            opts = [torch.optim.Adam(params, lr=0.001)]
         before = [p.detach().clone() for p in model.parameters()]
         if name == "DLinear":
             residual, trend = model.decompsition(x)
@@ -107,19 +122,22 @@ def train(args, run):
         model.train()
         for step, idx in enumerate(batches, 1):
             sample = windows[idx]
-            opt.zero_grad(set_to_none=True)
+            model.zero_grad(set_to_none=True)
             pred = model(sample[:, :L], None, None, None)
             assert pred.shape == (args.batch, H, 7)
             loss = (pred - sample[:, L:]).square().mean()
             assert torch.isfinite(loss)
             loss.backward()
             grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0, error_if_nonfinite=True)
-            opt.step()
+            for opt in opts:
+                opt.step()
             if run is not None and (step % args.log_every == 0 or step == args.steps):
                 run.log({f"{name}/train_mse": loss.item(), f"{name}/step": step,
                          f"{name}/gradient_norm": grad_norm.item(),
                          f"{name}/progress_pct": 100 * step / args.steps})
-        assert any(not torch.equal(a,b) for a,b in zip(before,model.parameters()))
+        assert any(b.ndim == 2 and not torch.equal(a, b)
+                   for a, b in zip(before, model.parameters()))
+        assert all(torch.isfinite(p).all() for p in model.parameters())
         model.eval()
         with torch.no_grad():
             pred = model(x, None, None, None)
@@ -133,16 +151,23 @@ def train(args, run):
         restored.load_state_dict(torch.load(path, weights_only=True))
         with torch.no_grad():
             torch.testing.assert_close(restored(x, None, None, None), pred)
-        result.update(reload_ok=True, updated=True, checkpoint_sha256=digest(path))
+        result.update(matrix_count=len(matrices), reload_ok=True, updated=True, checkpoint_sha256=digest(path))
         report["models"][name] = result
         if run is not None:
             run.log({f"{name}/val_mae": result["mae"], f"{name}/val_mse": result["mse"],
                      f"{name}/peak_gpu_mib": result["peak_allocated_bytes"] / 2**20,
                      f"{name}/seconds": result["seconds"], f"{name}/reload_ok": True})
-        del restored, model, opt, before, pred, loss
+        del restored, model, opt, opts, before, pred, loss, params, matrices
     output = json.dumps(report, indent=2, allow_nan=False)
     (args.out / "metrics.json").write_text(output)
     print(output)
+    if args.wandb == "online" and args.optimizer == "muon":
+        import wandb
+        artifact = wandb.Artifact(f"metrics-{run.id}", type="metrics")
+        artifact.add_file(str(args.out / "metrics.json"))
+        saved = run.log_artifact(artifact).wait()
+        (args.out / "receipt.json").write_text(json.dumps(dict(
+            name=saved.qualified_name, digest=saved.digest, id=saved.id)))
 
 
 if __name__ == "__main__":

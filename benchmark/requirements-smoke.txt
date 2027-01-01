@@ -1,0 +1,4 @@
+# Use the GPU runtime's CUDA PyTorch and NumPy installations.
+einops==0.8.1
+local-attention==1.11.2
+reformer-pytorch==1.4.4

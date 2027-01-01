@@ -1,0 +1,127 @@
+"""Reduced ETTm1 validation check. Run with python -m benchmark.smoke."""
+import argparse
+import hashlib
+import json
+import platform
+import subprocess
+import time
+import urllib.request
+from pathlib import Path
+from types import SimpleNamespace
+
+import numpy as np
+import torch
+
+from models import DLinear, PatchTST
+
+ROOT = Path(__file__).resolve().parent
+URL = "https://raw.githubusercontent.com/zhouhaoyi/ETDataset/main/ETT-small/ETTm1.csv"
+
+
+def digest(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def load(path):
+    sha = next(s.split()[0] for s in (ROOT / "SHA256SUMS").read_text().splitlines()
+               if s.endswith("data/ETTm1.csv"))
+    if not path.exists():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".part")
+        urllib.request.urlretrieve(URL, tmp)
+        if digest(tmp) != sha:
+            raise ValueError("Unexpected dataset checksum")
+        tmp.replace(path)
+    if digest(path) != sha:
+        raise ValueError("ETTm1 checksum mismatch")
+    train_end, val_end = 34560, 46080
+    raw = np.loadtxt(path, delimiter=",", skiprows=1, usecols=range(1, 8),
+                     max_rows=val_end, dtype=np.float32)
+    assert raw.shape == (val_end, 7) and np.isfinite(raw).all()
+    train = raw[:train_end].astype(np.float64)
+    scaled = (raw - train.mean(0)) / train.std(0)
+    return torch.tensor(scaled, dtype=torch.float32, device="cuda"), sha, train_end
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--data", type=Path, default=ROOT / "data/ETTm1.csv")
+    parser.add_argument("--out", type=Path, default=Path("results/smoke"))
+    parser.add_argument("--steps", type=int, default=8)
+    parser.add_argument("--batch", type=int, default=16)
+    parser.add_argument("--seed", type=int, default=17)
+    args = parser.parse_args()
+    assert torch.cuda.is_available() and args.steps > 0 and args.batch > 0
+    args.out.mkdir(parents=True, exist_ok=True)
+    cfg = SimpleNamespace(task_name="long_term_forecast", seq_len=512, pred_len=96,
+                          enc_in=7, moving_avg=25, d_model=32, n_heads=4, d_ff=64,
+                          factor=3, dropout=0.1, e_layers=1, activation="gelu")
+    data, sha, cut = load(args.data)
+    L, H = cfg.seq_len, cfg.pred_len
+    windows = data.unfold(0, L + H, 1).transpose(1, 2)
+    rng = torch.Generator().manual_seed(args.seed)
+    batches = torch.randint(cut - L - H + 1, (args.steps, args.batch), generator=rng)
+    # The same nonoverlapping validation targets and training draws for each model.
+    val = windows[cut-L::H][:32]
+    x, y = val[:, :L], val[:, L:]
+    assert y.shape == (32, H, 7)
+    report = dict(kind="reduced validation smoke", config=vars(cfg), seed=args.seed,
+                  batch=args.batch, steps=args.steps, dataset_sha256=sha,
+                  git=subprocess.check_output(["git","rev-parse","HEAD"], text=True).strip(),
+                  gpu=torch.cuda.get_device_name(), precision="float32", torch=str(torch.__version__),
+                  cuda=torch.version.cuda, python=platform.python_version(), numpy=np.__version__,
+                  train_rows=[0,cut], validation_origins=list(range(cut,cut+32*H,H)),
+                  output_shape=list(y.shape), models={})
+
+    def score(pred):
+        assert pred.shape == y.shape and torch.isfinite(pred).all()
+        return dict(mae=(pred-y).abs().mean().item(), mse=(pred-y).square().mean().item())
+
+    report["models"]["persistence"] = score(x[:, -1:].expand_as(y))
+    report["models"]["seasonal_naive"] = score(x[:, -96:])
+    for name, cls in [("DLinear", DLinear.Model), ("PatchTST", PatchTST.Model)]:
+        torch.manual_seed(args.seed)
+        model = cls(cfg).cuda()
+        opt = torch.optim.Adam(model.parameters(), lr=0.001)
+        before = [p.detach().clone() for p in model.parameters()]
+        if name == "DLinear":
+            residual, trend = model.decompsition(x)
+            torch.testing.assert_close(residual + trend, x)
+        torch.cuda.synchronize()
+        torch.cuda.reset_peak_memory_stats()
+        start = time.perf_counter()
+        model.train()
+        for idx in batches:
+            sample = windows[idx]
+            opt.zero_grad(set_to_none=True)
+            pred = model(sample[:, :L], None, None, None)
+            assert pred.shape == (args.batch, H, 7)
+            loss = (pred - sample[:, L:]).square().mean()
+            assert torch.isfinite(loss)
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0, error_if_nonfinite=True)
+            opt.step()
+        assert any(not torch.equal(a,b) for a,b in zip(before,model.parameters()))
+        model.eval()
+        with torch.no_grad():
+            pred = model(x, None, None, None)
+            result = score(pred)
+        torch.cuda.synchronize()
+        result.update(seconds=time.perf_counter()-start, last_train_mse=loss.item(),
+                      peak_allocated_bytes=torch.cuda.max_memory_allocated())
+        path = args.out / (name + ".pt")
+        torch.save(model.state_dict(), path)
+        restored = cls(cfg).cuda().eval()
+        restored.load_state_dict(torch.load(path, weights_only=True))
+        with torch.no_grad():
+            torch.testing.assert_close(restored(x, None, None, None), pred)
+        result.update(reload_ok=True, updated=True, checkpoint_sha256=digest(path))
+        report["models"][name] = result
+        del restored, model, opt, before, pred, loss
+    output = json.dumps(report, indent=2, allow_nan=False)
+    (args.out / "metrics.json").write_text(output)
+    print(output)
+
+
+if __name__ == "__main__":
+    main()

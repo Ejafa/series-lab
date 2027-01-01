@@ -12,6 +12,7 @@ from types import SimpleNamespace
 import numpy as np
 import torch
 
+from benchmark.tracking import track
 from models import DLinear, PatchTST
 
 ROOT = Path(__file__).resolve().parent
@@ -50,9 +51,17 @@ def main():
     parser.add_argument("--steps", type=int, default=8)
     parser.add_argument("--batch", type=int, default=16)
     parser.add_argument("--seed", type=int, default=17)
+    parser.add_argument("--wandb", choices=("disabled", "offline", "online"), default="disabled")
+    parser.add_argument("--log-every", type=int, default=1)
     args = parser.parse_args()
+    assert args.log_every > 0
     assert torch.cuda.is_available() and args.steps > 0 and args.batch > 0
     args.out.mkdir(parents=True, exist_ok=True)
+    with track(args.wandb, args.out) as run:
+        train(args, run)
+
+
+def train(args, run):
     cfg = SimpleNamespace(task_name="long_term_forecast", seq_len=512, pred_len=96,
                           enc_in=7, moving_avg=25, d_model=32, n_heads=4, d_ff=64,
                           factor=3, dropout=0.1, e_layers=1, activation="gelu")
@@ -79,6 +88,11 @@ def main():
 
     report["models"]["persistence"] = score(x[:, -1:].expand_as(y))
     report["models"]["seasonal_naive"] = score(x[:, -96:])
+    if run is not None:
+        run.config.update({k: v for k, v in report.items() if k != "models"})
+        run.config.update(dict(dataset="ETTm1", learning_rate=0.001, log_every=args.log_every))
+        run.log({f"{model}/val_{key}": value for model, scores in report["models"].items()
+                 for key, value in scores.items()})
     for name, cls in [("DLinear", DLinear.Model), ("PatchTST", PatchTST.Model)]:
         torch.manual_seed(args.seed)
         model = cls(cfg).cuda()
@@ -91,7 +105,7 @@ def main():
         torch.cuda.reset_peak_memory_stats()
         start = time.perf_counter()
         model.train()
-        for idx in batches:
+        for step, idx in enumerate(batches, 1):
             sample = windows[idx]
             opt.zero_grad(set_to_none=True)
             pred = model(sample[:, :L], None, None, None)
@@ -99,8 +113,12 @@ def main():
             loss = (pred - sample[:, L:]).square().mean()
             assert torch.isfinite(loss)
             loss.backward()
-            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0, error_if_nonfinite=True)
+            grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0, error_if_nonfinite=True)
             opt.step()
+            if run is not None and (step % args.log_every == 0 or step == args.steps):
+                run.log({f"{name}/train_mse": loss.item(), f"{name}/step": step,
+                         f"{name}/gradient_norm": grad_norm.item(),
+                         f"{name}/progress_pct": 100 * step / args.steps})
         assert any(not torch.equal(a,b) for a,b in zip(before,model.parameters()))
         model.eval()
         with torch.no_grad():
@@ -117,6 +135,10 @@ def main():
             torch.testing.assert_close(restored(x, None, None, None), pred)
         result.update(reload_ok=True, updated=True, checkpoint_sha256=digest(path))
         report["models"][name] = result
+        if run is not None:
+            run.log({f"{name}/val_mae": result["mae"], f"{name}/val_mse": result["mse"],
+                     f"{name}/peak_gpu_mib": result["peak_allocated_bytes"] / 2**20,
+                     f"{name}/seconds": result["seconds"], f"{name}/reload_ok": True})
         del restored, model, opt, before, pred, loss
     output = json.dumps(report, indent=2, allow_nan=False)
     (args.out / "metrics.json").write_text(output)

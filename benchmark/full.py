@@ -1,5 +1,7 @@
 """ETTm1 rolling evaluation. Run from the repository root."""
 import argparse
+import multiprocessing as mp
+from concurrent.futures import ProcessPoolExecutor
 import json
 import platform
 import subprocess
@@ -9,7 +11,7 @@ from types import SimpleNamespace
 
 import numpy as np
 import torch
-from benchmark.smoke import ROOT, load, digest
+from benchmark.smoke import ROOT, load, digest, prepare
 from benchmark.tracking import track
 from models import DLinear, PatchTST, iTransformer
 
@@ -45,7 +47,7 @@ def fit(args, model_name, seed, out, run):
     val = windows[cut-L:46080-L-H+1]
     assert (len(train), len(val)) == (33953, 11425)
     if args.check:
-        train, val = train[:65], val[:129]
+        train, val = train[:getattr(args, "check_rows", 65)], val[:129]
     config = dict(model=model_name, seed=seed, architecture=vars(cfg), dataset="ETTm1",
                   dataset_sha256=sha, train_windows=len(train), val_windows=len(val),
                   splits=[0, cut, 46080, 57600], optimizer="AdamW", lr=0.001,
@@ -129,23 +131,46 @@ def fit(args, model_name, seed, out, run):
             id=saved.id, digest=saved.digest, verified=True)))
 
 
+def run_one(args, name, seed):
+    label = f"ETTm1-{name}-AdamW-{seed}"
+    out = args.out / label
+    if (out/"done").exists():
+        return
+    out.mkdir(parents=True, exist_ok=True)
+    with track(args.wandb, out, label, "preflight" if args.check else "full-baseline") as run:
+        fit(args, name, seed, out, run)
+    (out/"done").touch()
+
+
+def pool(workers):
+    # Share imported CPU libraries, initialize CUDA independently in each child.
+    mp.set_forkserver_preload(["benchmark.full"])
+    return ProcessPoolExecutor(max_workers=workers, mp_context=mp.get_context("forkserver"),
+                               initializer=torch.set_num_threads, initargs=(1,))
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--data", type=Path, default=ROOT/"data/ETTm1.csv")
     p.add_argument("--out", type=Path, required=True)
     p.add_argument("--check", action="store_true")
     p.add_argument("--wandb", choices=["disabled","offline","online"], default="disabled")
+    p.add_argument("--workers", type=int, choices=range(1, 10), default=1)
     args = p.parse_args()
-    for seed in ([17] if args.check else [17,29,43]):
-        for name in MODELS:
-            label = f"ETTm1-{name}-AdamW-{seed}"
-            out = args.out / label
-            if (out/"done").exists():
-                continue
-            out.mkdir(parents=True, exist_ok=True)
-            with track(args.wandb, out, label, "preflight" if args.check else "full-baseline") as run:
-                fit(args, name, seed, out, run)
-            (out/"done").touch()
+    jobs = [(name, seed) for name in ("PatchTST", "iTransformer", "DLinear")
+            for seed in ([17] if args.check else [17, 29, 43])
+            if not (args.out / f"ETTm1-{name}-AdamW-{seed}" / "done").exists()]
+    if not jobs:
+        return
+    if args.workers == 1:
+        for name, seed in jobs:
+            run_one(args, name, seed)
+        return
+    prepare(args.data)
+    with pool(min(args.workers, len(jobs))) as executor:
+        futures = [executor.submit(run_one, args, name, seed) for name, seed in jobs]
+        for future in futures:
+            future.result()
 
 
 if __name__ == "__main__":

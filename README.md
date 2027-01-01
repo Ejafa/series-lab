@@ -1,3 +1,11 @@
+# Market JEPA
+
+Experiments in cross-series forecasting with joint embeddings and test-time training. Start with the [benchmark protocol](benchmark/README.md). The four ETT data files stay local under `benchmark/data/`.
+
+Based on [THUML Time-Series-Library](https://github.com/thuml/Time-Series-Library) at `6e01110dba954b293e5864b9aef79194a5d780f3`. The upstream documentation follows.
+
+---
+
 # Time Series Library (TSLib)
 TSLib is an open-source library for deep learning researchers, especially for deep time series analysis.
 

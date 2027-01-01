@@ -54,12 +54,13 @@ def main():
     parser.add_argument("--wandb", choices=("disabled", "offline", "online"), default="disabled")
     parser.add_argument("--log-every", type=int, default=1)
     parser.add_argument("--model", choices=["DLinear", "PatchTST", "iTransformer"])
-    parser.add_argument("--optimizer", choices=["adam", "muon"], default="adam")
+    parser.add_argument("--optimizer", choices=["adam", "adamw", "muon"], default="adamw")
     args = parser.parse_args()
     assert args.log_every > 0
     assert torch.cuda.is_available() and args.steps > 0 and args.batch > 0
     args.out.mkdir(parents=True, exist_ok=True)
-    with track(args.wandb, args.out) as run:
+    label = f"{args.model or 'pair'}-{args.optimizer}-{args.seed}"
+    with track(args.wandb, args.out, label) as run:
         train(args, run)
 
 
@@ -77,6 +78,7 @@ def train(args, run):
     x, y = val[:, :L], val[:, L:]
     assert y.shape == (32, H, 7)
     report = dict(optimizer=args.optimizer, model=args.model or "pair",
+                  weight_decay=0.01 if args.optimizer == "adamw" else 0.0,
                   matrix_lr=0.02 if args.optimizer == "muon" else 0.001,
                   auxiliary_lr=0.001, kind="reduced validation smoke", config=vars(cfg), seed=args.seed,
                   batch=args.batch, steps=args.steps, dataset_sha256=sha,
@@ -110,6 +112,8 @@ def train(args, run):
             other = [p for p in params if p.ndim != 2]
             if other:
                 opts.append(torch.optim.AdamW(other, lr=0.001, weight_decay=0.0))
+        elif args.optimizer == "adamw":
+            opts = [torch.optim.AdamW(params, lr=0.001, weight_decay=0.01)]
         else:
             opts = [torch.optim.Adam(params, lr=0.001)]
         before = [p.detach().clone() for p in model.parameters()]
@@ -161,7 +165,7 @@ def train(args, run):
     output = json.dumps(report, indent=2, allow_nan=False)
     (args.out / "metrics.json").write_text(output)
     print(output)
-    if args.wandb == "online" and args.optimizer == "muon":
+    if args.wandb == "online" and args.optimizer in ("adamw", "muon"):
         import wandb
         artifact = wandb.Artifact(f"metrics-{run.id}", type="metrics")
         artifact.add_file(str(args.out / "metrics.json"))

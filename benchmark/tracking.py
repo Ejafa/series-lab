@@ -5,7 +5,7 @@ import os
 
 
 @contextmanager
-def track(mode, out):
+def track(mode, out, label=None):
     if mode == "disabled":
         yield None
         return
@@ -14,6 +14,7 @@ def track(mode, out):
     import wandb
 
     with wandb.init(project=os.getenv("WANDB_PROJECT", "series-lab"),
+                    name=os.getenv("WANDB_NAME") or label,
                     entity=os.getenv("WANDB_ENTITY") or None,
                     mode=mode, dir=str(out.resolve()), job_type="validation-smoke",
                     save_code=False, settings=wandb.Settings(console="off")) as run:
